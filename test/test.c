@@ -1,0 +1,535 @@
+// SPDX-FileCopyrightText: 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
+
+// All of the session but main.c, with the kernel's part done here. Some programs draw in their windows, and some viewers
+// show them, each as fast or slowly as it likes. What a viewer is told has to be right at every step, and once everyone has
+// caught up they all have to have the same pictures. Some programs and viewers say what's wrong, which can only harm them
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "session.h"
+
+#define PROGRAMS 4
+#define VIEWERS 3
+#define NUMBERS 3 // windows for each program
+
+static int between(int low, int high){
+	return low + rand() % (high - low + 1);
+}
+
+static bool one_in(int times){
+	return rand() % times == 0;
+}
+
+static void failed(const char *why){
+	printf("session: FAIL: %s\n", why);
+	exit(1);
+}
+
+struct picture {
+	bool there, seen; // seen: it's been shown
+	u32 width, height;
+	draw_colour *drawn, *shown;
+	u32 id; // the session's
+	char title[64];
+	u32 held[8], buttons;
+	bool keyboard, mouse;
+	bool settled; // every viewer has what was last shown
+	u32 shown_width, shown_height;
+};
+
+static struct fake_program {
+	u32 cap; // (0: there isn't one)
+	bool wrong; // it's said something that it shouldn't have
+	int sent, events; // packets that aren't taken yet, each way
+	struct picture window[NUMBERS + 1];
+} programs[PROGRAMS];
+
+static struct fake_viewer {
+	u32 cap;
+	bool wrong, attached;
+	int waiting, sent;
+	u8 in[4 * 1024 * 1024];
+	size_t in_size;
+	struct shown {
+		u32 id; // (0: it's not in use)
+		u32 width, height, next_width, next_height, rows;
+		draw_colour *pixels, *next;
+		char title[64];
+	} window[PROGRAMS * NUMBERS + 30];
+} viewers[VIEWERS];
+
+static u32 next_cap = 1;
+static u32 frames, events, compared;
+
+static struct fake_program *program_of(u32 cap){
+	for(int i = 0; i < PROGRAMS; i++) if(cap != 0 && programs[i].cap == cap) return &programs[i];
+	return NULL;
+}
+static struct fake_viewer *viewer_of(u32 cap){
+	for(int i = 0; i < VIEWERS; i++) if(cap != 0 && viewers[i].cap == cap) return &viewers[i];
+	return NULL;
+}
+
+static void forget_program(struct fake_program *p){
+	for(int i = 0; i <= NUMBERS; i++){
+		free(p->window[i].drawn);
+		free(p->window[i].shown);
+	}
+	memset(p, 0, sizeof(*p));
+}
+static void forget_viewer(struct fake_viewer *v){
+	for(size_t i = 0; i < sizeof(v->window) / sizeof(v->window[0]); i++){
+		free(v->window[i].pixels);
+		free(v->window[i].next);
+	}
+	memset(v, 0, sizeof(*v));
+}
+
+// ---- What a viewer is told ----
+static struct shown *shown_with(struct fake_viewer *v, u32 id){
+	for(size_t i = 0; i < sizeof(v->window) / sizeof(v->window[0]); i++) if(v->window[i].id == id) return &v->window[i];
+	return NULL;
+}
+
+static void take_frame(struct shown *w, const u8 *data, size_t length){
+	struct xwm_frame f;
+	struct xwm_rect r;
+	if(length < sizeof(f) + sizeof(r)) failed("a frame is too short");
+	memcpy(&f, data, sizeof(f));
+	memcpy(&r, data + sizeof(f), sizeof(r));
+	const u8 *pixels = data + sizeof(f) + sizeof(r);
+	const bool band = f.encoding & XWM_FRAME_BAND;
+	if((f.encoding & ~XWM_FRAME_BAND) != XWM_ENC_RAW || f.num_rects != 1 || f.buffer_scale != 1) failed("a frame isn't what it should be");
+	if(length != sizeof(f) + sizeof(r) + f.pixel_data_bytes || f.pixel_data_bytes != (u32)r.w * r.h * 4) failed("a frame has the wrong length");
+	if(r.w == 0 || r.h == 0 || (u32)r.x + r.w > f.width || (u32)r.y + r.h > f.height) failed("a frame's part isn't in it");
+	draw_colour *to;
+	if(band){
+		if(r.x != 0 || r.w != f.width) failed("a band isn't whole rows");
+		if(r.y == 0){
+			free(w->next);
+			w->next = calloc((size_t)f.width * f.height, 4);
+			w->next_width = f.width;
+			w->next_height = f.height;
+			w->rows = 0;
+		}
+		if(w->next == NULL || w->next_width != f.width || w->next_height != f.height || w->rows != r.y) failed("a band doesn't follow the last");
+		w->rows += r.h;
+		to = w->next;
+	}else{
+		if(w->pixels == NULL || w->width != f.width || w->height != f.height || w->next != NULL) failed("a part of a picture that it hasn't got");
+		to = w->pixels;
+	}
+	for(u32 y = 0; y < r.h; y++) memcpy(to + (size_t)(r.y + y) * f.width + r.x, pixels + (size_t)y * r.w * 4, r.w * 4);
+	if(band && w->rows == f.height){
+		free(w->pixels);
+		w->pixels = w->next;
+		w->width = w->next_width;
+		w->height = w->next_height;
+		w->next = NULL;
+	}
+	frames++;
+}
+
+static void told(struct fake_viewer *v){
+	size_t at = 0;
+	struct xwm_msg_header h;
+	while(v->in_size - at >= sizeof(h)){
+		memcpy(&h, v->in + at, sizeof(h));
+		if(v->in_size - at - sizeof(h) < h.payload_length) break;
+		const u8 *data = v->in + at + sizeof(h);
+		u32 id;
+		memcpy(&id, data, sizeof(id));
+		if(h.msg_type != XWM_MSG_HELLO && !v->attached) failed("a viewer was told something before it said hello");
+		struct shown *w = shown_with(v, id);
+		if(h.msg_type == XWM_MSG_SURFACE_NEW){
+			if(w != NULL || id == 0) failed("there are two windows with the same id");
+			w = shown_with(v, 0);
+			if(w == NULL) failed("there are too many windows");
+			memset(w, 0, sizeof(*w));
+			w->id = id;
+		}else if(h.msg_type != XWM_MSG_HELLO){
+			if(w == NULL) failed("it's about a window that there isn't");
+			switch(h.msg_type){
+				case XWM_MSG_SURFACE_DEL:
+					free(w->pixels);
+					free(w->next);
+					memset(w, 0, sizeof(*w));
+					break;
+				case XWM_MSG_SURFACE_TITLE:
+					memcpy(w->title, data + 4, sizeof(w->title));
+					break;
+				case XWM_MSG_FRAME: take_frame(w, data, h.payload_length); break;
+				case XWM_MSG_SURFACE_DECORATION: case XWM_MSG_SURFACE_SIZE_LIMITS: break;
+				default: failed("a viewer was told something that isn't for it");
+			}
+		}
+		at += sizeof(h) + h.payload_length;
+	}
+	v->in_size -= at;
+	memmove(v->in, v->in + at, v->in_size);
+}
+
+// ---- What a program is told ----
+static void event(struct fake_program *p, const session_event *e){
+	if(e->window == 0 || e->window > NUMBERS) failed("an event for a window that isn't its");
+	struct picture *w = &p->window[e->window];
+	events++;
+	if(!w->there) return; // (it closed it just then)
+	const u32 bit = 1u << (e->number % 32);
+	if(e->what == SESSION_EVENT_KEY){
+		// (some that are pressed can be lost, but none can be let go twice)
+		if(!e->pressed && !(w->held[e->number / 32] & bit)) failed("a key was let go, and it wasn't held");
+		for(int i = 1; e->pressed && i <= NUMBERS; i++) for(int j = 0; j < 8; j++){
+			if(i != (int)e->window && p->window[i].there && p->window[i].held[j] != 0) failed("a key is still held in another window");
+		}
+		w->held[e->number / 32] = e->pressed ? w->held[e->number / 32] | bit : w->held[e->number / 32] & ~bit;
+	}else if(e->what == SESSION_EVENT_BUTTON){
+		if(!w->mouse) failed("a button, but the mouse isn't there");
+		if(!e->pressed && !(w->buttons & bit)) failed("a button was let go, and it wasn't held");
+		w->buttons = e->pressed ? w->buttons | bit : w->buttons & ~bit;
+	}else if(e->what == SESSION_EVENT_MOVE){
+		w->mouse = true;
+	}else if(e->what == SESSION_EVENT_GONE){
+		if(!w->mouse || w->buttons != 0) failed("the mouse went, and it wasn't there or a button was held");
+		w->mouse = false;
+	}else if(e->what == SESSION_EVENT_KEYBOARD){
+		if(w->keyboard == (e->pressed != 0)) failed("it was told the same about the keyboard twice");
+		w->keyboard = e->pressed;
+	}
+}
+
+// ---- What the kernel does ----
+bool cap_destroy(cap_id cap){
+	struct fake_program *p = program_of(cap.id);
+	struct fake_viewer *v = viewer_of(cap.id);
+	if(p != NULL){
+		if(!p->wrong) failed("a program was dropped, and it hadn't said anything wrong");
+		forget_program(p);
+	}
+	if(v != NULL){
+		if(!v->wrong) failed("a viewer was dropped, and it hadn't said anything wrong");
+		forget_viewer(v);
+	}
+	return true;
+}
+
+bool ipc_reply(cap_id cap, void *message, size_t size, cap_id *transfer, size_t transfer_max){
+	const graphics_packet *h = message;
+	struct fake_program *p = program_of(cap.id);
+	struct fake_viewer *v = viewer_of(cap.id);
+	(void)transfer;
+	(void)transfer_max;
+	if(size != sizeof(*h) + h->data_length) failed("a packet has the wrong length");
+	if(p == NULL && v == NULL) failed("it's talking to someone who's gone");
+	if(h->type == GRAPHICS_TAKEN){
+		int *sent = (p != NULL) ? &p->sent : &v->sent;
+		if((*sent)-- == 0) failed("it took something that wasn't sent");
+	}else if(p != NULL && h->type == SESSION_EVENT){
+		if(++p->events > SESSION_EVENTS_WAITING) failed("a program has too many events");
+		event(p, message);
+	}else if(v != NULL && h->type == GRAPHICS_DATA){
+		if(++v->waiting > GRAPHICS_DATA_WAITING) failed("a viewer has too many packets");
+		memcpy(v->in + v->in_size, (const u8 *)message + sizeof(*h), h->data_length);
+		v->in_size += h->data_length;
+		told(v);
+	}else if(p == NULL || h->type != SESSION_HELLO){
+		failed("it said something that isn't in the protocol");
+	}
+	return true;
+}
+
+// ---- What the programs do ----
+static void say(struct fake_program *p, u32 type, void *packet, size_t size){
+	graphics_packet *h = packet;
+	*h = (graphics_packet){ type, size - sizeof(*h) };
+	if(p->cap != 0){
+		p->sent++;
+		program_packet(program_find((cap_id){ p->cap }), packet, size);
+		programs_check();
+	}
+}
+
+static void draw(struct fake_program *p, u32 number){
+	static struct {
+		session_draw m;
+		u32 pixels[SESSION_PIXELS];
+	} d;
+	struct picture *w = &p->window[number];
+	const bool fill = one_in(3);
+	const int x = between(0, w->width - 1), y = between(0, w->height - 1);
+	const int width = between(1, fill ? (int)w->width - x : (int)w->width - x < 32 ? (int)w->width - x : 32);
+	const int height = between(1, fill ? (int)w->height - y : (int)w->height - y < 32 ? (int)w->height - y : 32);
+	d.m.window = number;
+	d.m.x = x;
+	d.m.y = y;
+	d.m.width = width;
+	d.m.height = height;
+	const u32 colour = rand();
+	for(int j = 0; j < height; j++) for(int i = 0; i < width; i++){
+		const u32 c = fill ? colour : (u32)rand();
+		if(!fill || (i == 0 && j == 0)) d.m.pixels[fill ? 0 : j * width + i] = c;
+		w->drawn[(size_t)(y + j) * w->width + x + i] = c;
+	}
+	say(p, fill ? SESSION_FILL : SESSION_DRAW, &d, sizeof(d.m) + (fill ? 1 : width * height) * 4);
+}
+
+static void program_step(void){
+	struct fake_program *p = &programs[between(0, PROGRAMS - 1)];
+	const u32 number = between(1, NUMBERS);
+	struct picture *w = &p->window[number];
+	if(p->cap == 0){
+		p->cap = next_cap++;
+		program_add((cap_id){ p->cap });
+		session_hello h = { .version = SESSION_VERSION };
+		p->sent--; // (it's not answered like the others)
+		say(p, SESSION_HELLO, &h, sizeof(h));
+		programs_answer();
+		return;
+	}
+	if(!program_find((cap_id){ p->cap })->answered) return;
+	if(one_in(3000)){ // it ends
+		p->wrong = true;
+		program_gone(program_find((cap_id){ p->cap }));
+		return;
+	}
+	if(p == &programs[0] && one_in(150)){ // this one gets it wrong
+		union {
+			graphics_packet h;
+			u32 words[40];
+		} m;
+		for(int i = 0; i < 40; i++) m.words[i] = one_in(2) ? (u32)between(0, 9) : (u32)rand();
+		p->wrong = true;
+		say(p, between(SESSION_HELLO, SESSION_CLOSE + 1), &m, 4 * between(2, 40));
+		// (it could have been all right, but we don't know what's in there now)
+		if(p->cap != 0) program_gone(program_find((cap_id){ p->cap }));
+		return;
+	}
+	if(!w->there){
+		session_window m = { .window = number, .width = between(1, 200), .height = between(1, 150) };
+		snprintf(m.title, sizeof(m.title), "window %d", rand());
+		memset(w, 0, sizeof(*w));
+		w->there = true;
+		w->width = m.width;
+		w->height = m.height;
+		w->drawn = calloc(m.width * m.height, 4);
+		memcpy(w->title, m.title, sizeof(w->title));
+		say(p, SESSION_WINDOW, &m, sizeof(m));
+		w->id = window_of(program_find((cap_id){ p->cap }), number)->id;
+		return;
+	}
+	session_about about = { .window = number };
+	switch(between(0, 40)){
+		case 0:
+			free(w->drawn);
+			free(w->shown);
+			memset(w, 0, sizeof(*w));
+			say(p, SESSION_CLOSE, &about, sizeof(about));
+			break;
+		case 1: case 2: {
+			session_size m = { .window = number, .width = one_in(40) ? (u32)between(1, 5000) : (u32)between(1, 200), .height = between(1, 150) };
+			w->width = m.width;
+			w->height = m.height;
+			free(w->drawn);
+			w->drawn = calloc(m.width * m.height, 4);
+			say(p, SESSION_SIZE, &m, sizeof(m));
+			break;
+		}
+		case 3: {
+			session_title m = { .window = number };
+			snprintf(m.title, sizeof(m.title), "now %d", rand());
+			memcpy(w->title, m.title, sizeof(w->title));
+			say(p, SESSION_TITLE, &m, sizeof(m));
+			break;
+		}
+		case 4: {
+			session_limits m = { .window = number, .least_width = between(0, 50), .most_width = between(0, 500) };
+			say(p, SESSION_LIMITS, &m, sizeof(m));
+			break;
+		}
+		case 5: case 6: case 7: case 8: case 9: case 10: case 11:
+			w->seen = true;
+			w->settled = false;
+			w->shown_width = w->width;
+			w->shown_height = w->height;
+			free(w->shown);
+			w->shown = malloc((size_t)w->width * w->height * 4);
+			memcpy(w->shown, w->drawn, (size_t)w->width * w->height * 4);
+			say(p, SESSION_SHOW, &about, sizeof(about));
+			break;
+		default: draw(p, number);
+	}
+}
+
+// ---- What the viewers do ----
+static void send(struct fake_viewer *v, const u8 *data, size_t size){
+	static union {
+		graphics_data packet;
+		u8 room[sizeof(graphics_data) + GRAPHICS_DATA_MAX];
+	} p;
+	for(size_t at = 0; at < size && v->cap != 0;){
+		size_t part = between(1, one_in(2) ? 9 : 400);
+		part = (part < size - at) ? part : size - at;
+		p.packet.header = (graphics_packet){ GRAPHICS_DATA, part };
+		memcpy(p.packet.data, data + at, part);
+		at += part;
+		v->sent++;
+		viewer_packet(viewer_find((cap_id){ v->cap }), &p.packet, sizeof(p.packet.header) + part);
+		viewers_update();
+	}
+}
+
+static void viewer_says(struct fake_viewer *v, u32 type, const void *payload, u32 length){
+	static u8 out[70000];
+	const struct xwm_msg_header h = { type, length };
+	memcpy(out, &h, sizeof(h));
+	memcpy(out + sizeof(h), payload, length);
+	if(v == &viewers[0] && one_in(400)){ // this one gets it wrong
+		v->wrong = true;
+		for(int i = between(1, 6); i > 0; i--) out[rand() % (sizeof(h) + length)] = rand();
+	}
+	send(v, out, sizeof(h) + length);
+	if(v->cap != 0 && v->wrong) viewer_gone(viewer_find((cap_id){ v->cap }));
+}
+
+static void viewer_step(void){
+	struct fake_viewer *v = &viewers[between(0, VIEWERS - 1)];
+	if(v->cap == 0){
+		if(!one_in(20)) return;
+		v->cap = next_cap++;
+		viewer_add((cap_id){ v->cap }, v == &viewers[0]);
+		viewers_update();
+		return;
+	}
+	if(!v->attached){
+		const struct xwm_attach_ack ack = { between(27, 30) };
+		const struct xwm_viewer_output o = { .width = 1024, .height = 768 };
+		v->attached = true;
+		for(int i = 0; i < PROGRAMS; i++) for(int j = 1; j <= NUMBERS; j++) programs[i].window[j].settled = false;
+		viewer_says(v, XWM_MSG_ATTACH_ACK, &ack, sizeof(ack));
+		if(v->cap != 0) viewer_says(v, XWM_MSG_VIEWER_OUTPUT, &o, sizeof(o));
+		programs_answer();
+		return;
+	}
+	if(one_in(3000)){
+		v->wrong = true;
+		viewer_gone(viewer_find((cap_id){ v->cap }));
+		return;
+	}
+	const struct shown *w = &v->window[between(0, NUMBERS * PROGRAMS)];
+	const u32 id = one_in(30) ? (u32)between(0, 50) : w->id;
+	static const u8 nothing[66000];
+	switch(between(0, 12)){
+		case 0: case 1: case 2: {
+			static const u32 keys[] = { 30, 42, 29, 16, 57, 103, 0, 999, XWM_KEY_MODIFIERS_ONLY };
+			const struct xwm_input_key k = { .surface_id = id, .key = keys[between(0, 8)], .state = between(0, 1), .mods_depressed = between(0, 1) };
+			viewer_says(v, XWM_MSG_INPUT_KEY, &k, sizeof(k));
+			break;
+		}
+		case 3: case 4: case 5: case 6: case 7: {
+			struct {
+				struct xwm_input_ptr p;
+				struct xwm_ptr_scroll scroll;
+			} __attribute__((packed)) m = {
+				.p = { .surface_id = id, .event_type = between(0, 5), .x = between(-9, 200) * 256, .y = between(-9, 200) * 256, .button = between(0x10F, 0x113), .button_state = between(0, 1) },
+				.scroll = { .flags = rand() & 0xFF, .value120 = { between(-240, 240), 0 }, .value = { rand(), rand() } },
+			};
+			viewer_says(v, XWM_MSG_INPUT_PTR, &m, (m.p.event_type == XWM_PTR_SCROLL) ? sizeof(m) : sizeof(m.p));
+			break;
+		}
+		case 8: case 9: {
+			const struct xwm_surface_configure c = { id, one_in(9) ? (u32)rand() : (u32)between(0, 300), between(0, 300), rand() & 0x1F };
+			viewer_says(v, XWM_MSG_SURFACE_CONFIGURE, &c, sizeof(c));
+			break;
+		}
+		case 10: {
+			const struct xwm_surface_close c = { id };
+			viewer_says(v, XWM_MSG_SURFACE_CLOSE, &c, sizeof(c));
+			break;
+		}
+		case 11: // something that we don't do
+			if(one_in(20)) viewer_says(v, XWM_MSG_VIEWER_KEYMAP, nothing, between(0, sizeof(nothing)));
+			break;
+		default: viewer_says(v, between(0x70, 0x90), nothing, between(0, 300));
+	}
+}
+
+// Take what's been sent to them
+static void take_step(bool all){
+	graphics_packet taken = { GRAPHICS_TAKEN, 0 };
+	for(int i = 0; i < PROGRAMS; i++){
+		struct fake_program *p = &programs[i];
+		while(p->cap != 0 && p->events > 0 && (all || one_in(2))){
+			p->events--;
+			program_packet(program_find((cap_id){ p->cap }), &taken, sizeof(taken));
+		}
+	}
+	for(int i = 0; i < VIEWERS; i++){
+		struct fake_viewer *v = &viewers[i];
+		while(v->cap != 0 && v->waiting > 0 && (all || !one_in(3 + 4 * i))){
+			graphics_data *p = malloc(sizeof(taken));
+			memcpy(p, &taken, sizeof(taken));
+			v->waiting--;
+			viewer_packet(viewer_find((cap_id){ v->cap }), p, sizeof(taken));
+			free(p);
+			viewers_update();
+		}
+	}
+}
+
+// Everyone has caught up, so they should all have the same
+static void compare(void){
+	take_step(true);
+	for(int i = 0; i < VIEWERS; i++){
+		struct fake_viewer *v = &viewers[i];
+		int there = 0;
+		if(v->cap == 0 || !v->attached) continue;
+		for(size_t j = 0; j < sizeof(v->window) / sizeof(v->window[0]); j++) there += v->window[j].id != 0;
+		for(int j = 0; j < PROGRAMS; j++) for(int k = 1; k <= NUMBERS; k++){
+			const struct picture *w = &programs[j].window[k];
+			if(programs[j].cap == 0 || !w->there || !w->seen) continue;
+			there--;
+			const struct shown *s = shown_with(v, w->id);
+			if(s == NULL) failed("a viewer hasn't got a window");
+			const struct window *real = window_with_id(w->id);
+			if(strcmp(s->title, w->title) != 0) failed("a title is wrong");
+			// (if it's drawing it could have been any part of the way there, but it can't see any of what's not finished)
+			if(real->drawing && !w->settled) continue;
+			if(s->pixels == NULL || s->next != NULL || s->width != w->shown_width || s->height != w->shown_height) failed("a window has the wrong size");
+			for(size_t at = 0; at < (size_t)s->width * s->height; at++) if(s->pixels[at] != (w->shown[at] | 0xFF000000u)) failed("a window has the wrong pixels");
+			compared++;
+		}
+		if(there != 0) failed("a viewer has a window that's gone");
+	}
+	for(int j = 0; j < PROGRAMS; j++) for(int k = 1; k <= NUMBERS; k++){
+		struct picture *w = &programs[j].window[k];
+		if(programs[j].cap != 0 && w->there && w->seen) w->settled = w->settled || !window_with_id(w->id)->drawing;
+	}
+}
+
+int main(int argc, char **argv){
+	if(argc != 3) return 2;
+	srand(atoi(argv[1]));
+	for(int time = 0; time < atoi(argv[2]); time++){
+		if(one_in(3)) viewer_step();
+		else program_step();
+		viewers_update();
+		programs_check();
+		take_step(false);
+		if(one_in(200)) compare();
+	}
+	compare();
+	for(int i = 0; i < PROGRAMS; i++) if(programs[i].cap != 0){
+		programs[i].wrong = true;
+		program_gone(program_find((cap_id){ programs[i].cap }));
+	}
+	for(int i = 0; i < VIEWERS; i++) if(viewers[i].cap != 0){
+		viewers[i].wrong = true;
+		viewer_gone(viewer_find((cap_id){ viewers[i].cap }));
+	}
+	if(windows != NULL || compared == 0 || events == 0) failed("nothing was tried, or a window is left");
+	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
+	return 0;
+}
