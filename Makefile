@@ -1,0 +1,10 @@
+MODULE_NAME = session
+C_CODE = main.c program.c window.c viewer.c input.c rects.c
+ASM_CODE =
+CLEAN =
+ALL_TARGETS =
+
+LDOPTS = $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
+ALL_OBJS = $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
+
+include $(BUILD_HELPERS)/Makefile.user
