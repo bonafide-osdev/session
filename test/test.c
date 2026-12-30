@@ -214,6 +214,16 @@ static void event(struct fake_program *p, const session_event *e){
 	}
 }
 
+// ---- What was copied ----
+static char copied[SESSION_COPY_MAX + 1];
+static u32 copied_length = 0, paste_at, pastes = 0;
+
+static bool has_keyboard(const struct fake_program *p){
+	bool has = false;
+	for(int i = 1; i <= NUMBERS; i++) has = has || (p->window[i].there && window_of(program_find((cap_id){ p->cap }), i)->keyboard);
+	return has;
+}
+
 // ---- What the kernel does ----
 bool cap_destroy(cap_id cap){
 	struct fake_program *p = program_of(cap.id);
@@ -253,6 +263,17 @@ bool ipc_reply(cap_id cap, void *message, size_t size, cap_id *transfer, size_t 
 		memcpy(v->in + v->in_size, (const u8 *)message + sizeof(*h), h->data_length);
 		v->in_size += h->data_length;
 		told(v);
+	}else if(p != NULL && h->type == SESSION_PASTED){
+		const session_text *m = message;
+		const u32 there = size - sizeof(*m);
+		if(m->at != paste_at) failed("it's some other part of the text");
+		if(!has_keyboard(p) || copied_length == 0) {
+			if(there != 0 || m->total != 0) failed("a program that isn't being used was given what was copied");
+		}else{
+			const u32 left = (paste_at < copied_length) ? copied_length - paste_at : 0;
+			if(m->total != copied_length || there != ((left < SESSION_TEXT) ? left : SESSION_TEXT) || memcmp(m->text, copied + paste_at, there) != 0) failed("it isn't what was copied");
+			pastes += there != 0;
+		}
 	}else if(p == NULL || h->type != SESSION_HELLO){
 		failed("it said something that isn't in the protocol");
 	}
@@ -294,6 +315,36 @@ static void draw(struct fake_program *p, u32 number){
 	say(p, fill ? SESSION_FILL : SESSION_DRAW, &d, sizeof(d.m) + (fill ? 1 : width * height) * 4);
 }
 
+static void copy_step(struct fake_program *p){
+	static union {
+		session_text m;
+		u8 room[sizeof(session_text) + SESSION_TEXT];
+	} t;
+	static char text[SESSION_COPY_MAX];
+	if(one_in(2)){
+		session_paste m = { .at = one_in(3) ? 0 : (u32)between(0, copied_length + 10) };
+		paste_at = m.at;
+		say(p, SESSION_PASTE, &m, sizeof(m));
+		return;
+	}
+	const u32 total = one_in(3) ? between(0, SESSION_COPY_MAX) : between(0, 100);
+	for(u32 i = 0; i < total; i++) text[i] = rand();
+	const bool can = has_keyboard(p);
+	const bool stop = one_in(9); // (it changes its mind)
+	u32 at = 0;
+	do{
+		const u32 left = total - at, size = (left == 0) ? 0 : between(1, (left < SESSION_TEXT) ? left : SESSION_TEXT);
+		t.m = (session_text){ .total = total, .at = at };
+		memcpy(t.m.text, text + at, size);
+		if(can && at + size == total){
+			memcpy(copied, text, total);
+			copied_length = total;
+		}
+		say(p, SESSION_COPY, &t, sizeof(t.m) + size);
+		at += size;
+	}while(at < total && !stop);
+}
+
 static void program_step(void){
 	struct fake_program *p = &programs[between(0, PROGRAMS - 1)];
 	const u32 number = between(1, NUMBERS);
@@ -313,16 +364,30 @@ static void program_step(void){
 		program_gone(program_find((cap_id){ p->cap }));
 		return;
 	}
-	if(p == &programs[0] && one_in(150)){ // this one gets it wrong
+	if(p == &programs[0] && one_in(100)){ // this one gets it wrong
 		union {
 			graphics_packet h;
 			u32 words[40];
 		} m;
 		for(int i = 0; i < 40; i++) m.words[i] = one_in(2) ? (u32)between(0, 9) : (u32)rand();
 		p->wrong = true;
-		say(p, between(SESSION_HELLO, SESSION_CLOSE + 1), &m, 4 * between(2, 40));
+		const u32 type = between(SESSION_HELLO, SESSION_PASTE + 1);
+		if(type == SESSION_COPY) m.words[3] = SESSION_COPY_MAX + 1; // (or we wouldn't know what's copied now)
+		paste_at = m.words[2];
+		if(type == SESSION_COPY && one_in(2)){ // there's more than it says
+			m.words[3] = between(0, 100);
+			m.words[4] = one_in(2) ? 0 : m.words[3];
+			say(p, type, &m, sizeof(m));
+			if(p->cap != 0) failed("it can copy more than it says");
+			return;
+		}
+		say(p, type, &m, 4 * between(2, 40));
 		// (it could have been all right, but we don't know what's in there now)
 		if(p->cap != 0) program_gone(program_find((cap_id){ p->cap }));
+		return;
+	}
+	if(one_in(40)){
+		copy_step(p);
 		return;
 	}
 	if(!w->there){
@@ -550,7 +615,7 @@ int main(int argc, char **argv){
 		viewers[i].wrong = true;
 		viewer_gone(viewer_find((cap_id){ viewers[i].cap }));
 	}
-	if(windows != NULL || compared == 0 || events == 0 || agains == 0) failed("nothing was tried, or a window is left");
+	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
 	return 0;
 }

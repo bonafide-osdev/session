@@ -1,5 +1,5 @@
 MODULE_NAME = session
-C_CODE = main.c program.c window.c viewer.c input.c rects.c
+C_CODE = main.c program.c window.c viewer.c input.c copy.c rects.c
 ASM_CODE =
 CLEAN =
 ALL_TARGETS =

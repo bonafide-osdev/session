@@ -36,6 +36,8 @@ struct program {
 	bool hello; // it's said that (or it might not be a program)
 	bool answered; // and it's been told what screen there is
 	bool bad; // it's to be dropped
+	char *copying; // what it's copying, until it's all here
+	u32 copy_total, copy_at;
 	int waiting; // how many events it hasn't taken yet
 	session_event events[EVENTS]; // what else there is to send, from first
 	int first, count;
@@ -94,6 +96,14 @@ bool window_draw(struct window *w, const session_draw *m, size_t pixels, bool fi
 void window_show(struct window *w);
 void window_close(struct window *w);
 void windows_gone(const struct program *p);
+
+// Is this the program that's being used ?
+bool program_has_keyboard(const struct program *p);
+
+// ---- copy.c ----
+// What was copied last. false: a program can't say that
+bool copy_take(struct program *p, const session_text *m, size_t size);
+bool copy_give(const struct program *p, const session_paste *m);
 
 // ---- viewer.c ----
 #define VIEWER_OUT (64 * 1024)

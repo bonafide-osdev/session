@@ -20,6 +20,7 @@ union packet {
 	graphics_packet header; // (auth's is the same)
 	graphics_data data;
 	u8 data_room[sizeof(graphics_data) + GRAPHICS_DATA_MAX];
+	u8 text_room[sizeof(session_text) + SESSION_TEXT];
 	u8 draw_room[sizeof(session_draw) + SESSION_PIXELS * sizeof(draw_colour)];
 	struct {
 		auth_packet header;
