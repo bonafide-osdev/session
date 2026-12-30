@@ -46,6 +46,7 @@ void program_gone(struct program *p){
 	unlink_program(p);
 	windows_gone(p);
 	cap_destroy(p->cap);
+	free(p->copying);
 	free(p);
 }
 
@@ -149,6 +150,18 @@ static bool about_window(struct program *p, const void *packet, size_t size){
 	return true;
 }
 
+static bool program_says(struct program *p, const void *packet, size_t size){
+	const u32 type = ((const graphics_packet *)packet)->type;
+	if(type == SESSION_WINDOW && size == sizeof(session_window)){
+		return window_make(p, packet);
+	}else if(type == SESSION_COPY && size >= sizeof(session_text)){
+		return copy_take(p, packet, size - sizeof(session_text));
+	}else if(type == SESSION_PASTE && size == sizeof(session_paste)){
+		return copy_give(p, packet);
+	}
+	return about_window(p, packet, size);
+}
+
 void program_packet(struct program *p, const void *packet, size_t size){
 	const graphics_packet *header = packet;
 	graphics_packet taken = { GRAPHICS_TAKEN, 0 };
@@ -165,8 +178,7 @@ void program_packet(struct program *p, const void *packet, size_t size){
 	}else if(header->type == GRAPHICS_TAKEN && size == sizeof(*header) && p->waiting > 0){
 		p->waiting--;
 		send_events(p);
-	}else if(p->answered && ((header->type == SESSION_WINDOW && size == sizeof(session_window)) ? window_make(p, packet) :
-			about_window(p, packet, size))){
+	}else if(p->answered && program_says(p, packet, size)){
 		p->bad = !ipc_reply(p->cap, &taken, sizeof(taken), NULL, 0);
 	}else{
 		printf("SESSION: a program said something wrong (0x%x, %u bytes)\n", (unsigned)header->type, (unsigned)size);
