@@ -7,7 +7,9 @@
 // That one also says how large windows are. When another is used, what's held on the old one is let go first
 
 #include "string.h"
+#include "sys/os.h"
 #include "con/evdev.h"
+#include "con/keys.h"
 
 #include "session.h"
 
@@ -15,45 +17,54 @@
 #define FIRST_BUTTON 0x110
 
 static struct viewer *control = NULL; // (NULL: nobody's used any yet)
-static struct window *keys_for = NULL; // what the keys that are held were for
-static u8 held[256 / 8];
-static struct window *over = NULL; // where the mouse is
-static u32 buttons = 0;
-static int at_x, at_y;
-static u32 modifiers = 0;
 
-static void tell(const struct window *w, u32 what, u32 number, bool pressed, int x, int y, bool needed){
+// (in hundredths of a second)
+#define AGAIN_FIRST 40
+#define AGAIN_NEXT 4
+
+static void tell(const struct window *w, u32 what, u32 number, u32 pressed, int x, int y, bool needed){
 	const session_event e = {
-		{ SESSION_EVENT, sizeof(e) - sizeof(e.header) }, w->number, what, number, pressed, x, y, modifiers,
+		{ SESSION_EVENT, sizeof(e) - sizeof(e.header) }, w->number, what, number, pressed, x, y, w->used.modifiers,
 	};
 	program_event(w->program, &e, needed);
 }
 
-static void release_keys(void){
-	for(int key = 0; key < 256 && keys_for != NULL; key++){
-		if(held[key / 8] >> (key % 8) & 1){
-			tell(keys_for, SESSION_EVENT_KEY, key, false, 0, 0, true);
-		}
-	}
-	memset(held, 0, sizeof(held));
-	keys_for = NULL;
+static bool keys_held(const struct window *w){
+	static const u8 none[sizeof(w->used.held)];
+	return memcmp(w->used.held, none, sizeof(none)) != 0;
 }
 
-static void leave(void){
-	for(int i = 0; i < BUTTONS && over != NULL; i++){
-		if(buttons >> i & 1){
-			tell(over, SESSION_EVENT_BUTTON, i, false, at_x, at_y, true);
+static void release_keys(struct window *w){
+	struct used *u = &w->used;
+	for(int key = 0; key < 256; key++){
+		if(u->held[key / 8] >> (key % 8) & 1){
+			tell(w, SESSION_EVENT_KEY, key, false, 0, 0, true);
 		}
 	}
-	if(over != NULL){
-		tell(over, SESSION_EVENT_GONE, 0, false, 0, 0, true);
+	memset(u->held, 0, sizeof(u->held));
+	u->again = 0;
+}
+
+static void leave(struct window *w){
+	struct used *u = &w->used;
+	for(int i = 0; i < BUTTONS; i++){
+		if(u->buttons >> i & 1){
+			tell(w, SESSION_EVENT_BUTTON, i, false, u->x, u->y, true);
+		}
 	}
-	over = NULL;
-	buttons = 0;
+	u->buttons = 0;
+	if(u->mouse){
+		u->mouse = false;
+		tell(w, SESSION_EVENT_GONE, 0, false, 0, 0, true);
+	}
 }
 
 static void set_keyboard(struct window *w, bool has){
 	if(w->keyboard != has){
+		if(!has){
+			release_keys(w);
+			w->used.modifiers = 0;
+		}
 		w->keyboard = has;
 		tell(w, SESSION_EVENT_KEYBOARD, 0, has, 0, 0, true);
 	}
@@ -61,12 +72,12 @@ static void set_keyboard(struct window *w, bool has){
 
 static void take_control(struct viewer *v){
 	if(control != v){
-		release_keys();
-		leave();
 		for(struct window *w = windows; w != NULL; w = w->next){
+			release_keys(w);
+			leave(w);
 			set_keyboard(w, false);
+			w->used.modifiers = 0;
 		}
-		modifiers = 0;
 		control = v;
 	}
 }
@@ -74,17 +85,6 @@ static void take_control(struct viewer *v){
 void input_forget_viewer(const struct viewer *v){
 	if(control == v){
 		take_control(NULL);
-	}
-}
-
-void input_forget_window(const struct window *w){
-	if(keys_for == w){
-		keys_for = NULL;
-		memset(held, 0, sizeof(held));
-	}
-	if(over == w){
-		over = NULL;
-		buttons = 0;
 	}
 }
 
@@ -99,15 +99,16 @@ static u8 key_of(u32 number){
 	return 0;
 }
 
-static void set_modifiers(const struct xwm_input_key *m){
+static u32 modifiers_of(const struct xwm_input_key *m){
 	enum { shift = 0x01, lock = 0x02, ctrl = 0x04, alt = 0x08, num_lock = 0x10, super = 0x40 }; // (as keymaps have them)
 	const u32 down = m->mods_depressed | m->mods_latched | m->mods_locked;
-	modifiers = ((down & shift) ? SESSION_MODIFIER_SHIFT : 0) | ((down & ctrl) ? SESSION_MODIFIER_CTRL : 0) |
+	return ((down & shift) ? SESSION_MODIFIER_SHIFT : 0) | ((down & ctrl) ? SESSION_MODIFIER_CTRL : 0) |
 		((down & alt) ? SESSION_MODIFIER_ALT : 0) | ((down & super) ? SESSION_MODIFIER_SUPER : 0) |
 		((down & lock) ? SESSION_MODIFIER_CAPS_LOCK : 0) | ((down & num_lock) ? SESSION_MODIFIER_NUM_LOCK : 0);
 }
 
 static void on_key(struct viewer *v, struct window *w, const struct xwm_input_key *m){
+	struct used *u = &w->used;
 	const bool only_modifiers = m->key == XWM_KEY_MODIFIERS_ONLY;
 	const u8 key = only_modifiers ? 0 : key_of(m->key), bit = 1 << (key % 8);
 	if(key != 0 && m->state != 0){
@@ -117,66 +118,89 @@ static void on_key(struct viewer *v, struct window *w, const struct xwm_input_ke
 		return;
 	}
 	if(only_modifiers || m->mods_depressed != 0 || m->mods_locked != 0){ // (some only say so by themselves)
-		set_modifiers(m);
+		w->used.modifiers = modifiers_of(m);
 	}
 	if(key == 0){
 		return;
 	}
 	if(m->state != 0){
-		if(keys_for != w){
-			release_keys();
-		}
-		keys_for = w;
-		held[key / 8] |= bit;
+		u->held[key / 8] |= bit;
 		tell(w, SESSION_EVENT_KEY, key, true, 0, 0, false);
-	}else if(keys_for == w && (held[key / 8] & bit)){
-		held[key / 8] &= ~bit;
+		if(key < KEY_LEFT_CTRL && key != KEY_CAPS_LOCK && key != KEY_NUM_LOCK){ // (not those that only change the others)
+			u->again = key;
+			get_time(&u->again_at);
+			u->again_at += AGAIN_FIRST;
+		}
+	}else if(u->held[key / 8] & bit){
+		u->held[key / 8] &= ~bit;
 		tell(w, SESSION_EVENT_KEY, key, false, 0, 0, true);
+		u->again = (u->again == key) ? 0 : u->again;
 	}
 }
 
+bool input_again(void){
+	bool any = false;
+	u64 now = 0;
+	get_time(&now);
+	for(struct window *w = windows; w != NULL; w = w->next){
+		struct used *u = &w->used;
+		if(u->again != 0 && now >= u->again_at){
+			u->again_at = now + AGAIN_NEXT;
+			if(program_idle(w->program)){ // (or it would still be doing them after the key's let go)
+				tell(w, SESSION_EVENT_KEY, u->again, SESSION_KEY_AGAIN, 0, 0, false);
+			}
+		}
+		any = any || u->again != 0;
+	}
+	return any;
+}
+
 // ---- The mouse ----
-static void on_button(struct viewer *v, struct window *w, u32 number, bool pressed){
+static void on_button(struct window *w, u32 number, bool pressed){
+	struct used *u = &w->used;
 	const u32 button = number - FIRST_BUTTON;
-	if(button >= BUTTONS || (!pressed && (over != w || !(buttons >> button & 1)))){
+	if(button >= BUTTONS || (!pressed && !(u->buttons >> button & 1))){
 		return;
 	}
-	if(pressed && (over != w || control != v)){
-		return; // (it didn't say that it was in there)
+	u->buttons = pressed ? (u->buttons | 1u << button) : (u->buttons & ~(1u << button));
+	tell(w, SESSION_EVENT_BUTTON, button, pressed, u->x, u->y, !pressed);
+}
+
+static bool anything_held(void){
+	for(const struct window *w = windows; w != NULL; w = w->next){
+		if(keys_held(w) || w->used.buttons != 0){
+			return true;
+		}
 	}
-	buttons = pressed ? (buttons | 1u << button) : (buttons & ~(1u << button));
-	tell(w, SESSION_EVENT_BUTTON, button, pressed, at_x, at_y, !pressed);
+	return false;
 }
 
 static void on_pointer(struct viewer *v, struct window *w, const struct xwm_input_ptr *m, const struct xwm_ptr_scroll *scroll){
 	const u32 type = m->event_type;
+	struct used *u = &w->used;
 	// (moving one around doesn't take over from someone who's holding something)
-	const bool busy = control != v && (keys_for != NULL || buttons != 0);
-	if(busy && !(type == XWM_PTR_BUTTON && m->button_state != 0)){
+	if(control != v && anything_held() && !(type == XWM_PTR_BUTTON && m->button_state != 0)){
 		return;
 	}
 	if(type == XWM_PTR_LEAVE){
-		if(control == v && over == w){
-			leave();
+		if(control == v){
+			leave(w);
 		}
 		return;
 	}
 	take_control(v);
 	if(type != XWM_PTR_SCROLL){
 		const int x = m->x >> 8, y = m->y >> 8; // (it has 8 bits after the point)
-		const bool moved = over != w || x != at_x || y != at_y;
-		if(over != w){
-			leave();
-			over = w;
-		}
-		at_x = x;
-		at_y = y;
+		const bool moved = !u->mouse || x != u->x || y != u->y;
+		u->mouse = true;
+		u->x = x;
+		u->y = y;
 		if(moved){
 			tell(w, SESSION_EVENT_MOVE, 0, false, x, y, false);
 		}
 	}
 	if(type == XWM_PTR_BUTTON){
-		on_button(v, w, m->button, m->button_state != 0);
+		on_button(w, m->button, m->button_state != 0);
 	}else if(scroll != NULL){
 		int turned[2] = { 0, 0 }; // (down, and to the right)
 		for(int i = 0; i < 2; i++){

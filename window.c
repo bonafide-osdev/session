@@ -127,7 +127,6 @@ void window_close(struct window *w){
 	*at = w->next;
 	count--;
 	viewers_window_gone(w);
-	input_forget_window(w);
 	pixels_used -= (size_t)w->picture.width * w->picture.height;
 	free(w->picture.pixels);
 	free(w);

@@ -19,6 +19,10 @@ static int between(int low, int high){
 	return low + rand() % (high - low + 1);
 }
 
+static int stepping = 0; // which viewer is saying something
+static u64 now = 0; // (hundredths of a second)
+static unsigned agains = 0;
+
 static bool one_in(int times){
 	return rand() % times == 0;
 }
@@ -36,6 +40,8 @@ struct picture {
 	char title[64];
 	u32 held[8], buttons;
 	bool keyboard, mouse;
+	u64 last_again;
+	int held_by; // which viewer they were pressed at
 	bool settled; // every viewer has what was last shown
 	u32 shown_width, shown_height;
 };
@@ -182,9 +188,15 @@ static void event(struct fake_program *p, const session_event *e){
 	if(e->what == SESSION_EVENT_KEY){
 		// (some that are pressed can be lost, but none can be let go twice)
 		if(!e->pressed && !(w->held[e->number / 32] & bit)) failed("a key was let go, and it wasn't held");
-		for(int i = 1; e->pressed && i <= NUMBERS; i++) for(int j = 0; j < 8; j++){
-			if(i != (int)e->window && p->window[i].there && p->window[i].held[j] != 0) failed("a key is still held in another window");
+		if(e->pressed == SESSION_KEY_AGAIN){
+			if(now < w->last_again + 4) failed("a key is said again too soon");
+			w->last_again = now;
+			agains++;
 		}
+		for(int i = 1; e->pressed == 1 && i <= NUMBERS; i++) for(int j = 0; j < 8; j++){
+			if(p->window[i].there && p->window[i].held_by != stepping && p->window[i].held[j] != 0) failed("a key is still held at another viewer");
+		}
+		if(e->pressed == 1) w->held_by = stepping;
 		w->held[e->number / 32] = e->pressed ? w->held[e->number / 32] | bit : w->held[e->number / 32] & ~bit;
 	}else if(e->what == SESSION_EVENT_BUTTON){
 		if(!w->mouse) failed("a button, but the mouse isn't there");
@@ -198,6 +210,7 @@ static void event(struct fake_program *p, const session_event *e){
 	}else if(e->what == SESSION_EVENT_KEYBOARD){
 		if(w->keyboard == (e->pressed != 0)) failed("it was told the same about the keyboard twice");
 		w->keyboard = e->pressed;
+		for(int j = 0; j < 8 && !e->pressed; j++) if(w->held[j] != 0) failed("a key is still held, and it hasn't got the keyboard");
 	}
 }
 
@@ -213,6 +226,11 @@ bool cap_destroy(cap_id cap){
 		if(!v->wrong) failed("a viewer was dropped, and it hadn't said anything wrong");
 		forget_viewer(v);
 	}
+	return true;
+}
+
+bool get_time(u64 *time){
+	*time = now;
 	return true;
 }
 
@@ -395,7 +413,8 @@ static void viewer_says(struct fake_viewer *v, u32 type, const void *payload, u3
 }
 
 static void viewer_step(void){
-	struct fake_viewer *v = &viewers[between(0, VIEWERS - 1)];
+	stepping = between(0, VIEWERS - 1);
+	struct fake_viewer *v = &viewers[stepping];
 	if(v->cap == 0){
 		if(!one_in(20)) return;
 		v->cap = next_cap++;
@@ -515,6 +534,8 @@ int main(int argc, char **argv){
 	for(int time = 0; time < atoi(argv[2]); time++){
 		if(one_in(3)) viewer_step();
 		else program_step();
+		now += one_in(2);
+		input_again();
 		viewers_update();
 		programs_check();
 		take_step(false);
@@ -529,7 +550,7 @@ int main(int argc, char **argv){
 		viewers[i].wrong = true;
 		viewer_gone(viewer_find((cap_id){ viewers[i].cap }));
 	}
-	if(windows != NULL || compared == 0 || events == 0) failed("nothing was tried, or a window is left");
+	if(windows != NULL || compared == 0 || events == 0 || agains == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
 	return 0;
 }
