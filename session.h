@@ -50,12 +50,25 @@ void program_gone(struct program *p);
 bool programs_any(void);
 // Something happened to one of its windows
 void program_event(struct program *p, const session_event *e, bool needed);
+// Has it dealt with all that it's been told ?
+bool program_idle(const struct program *p);
 // Tell those that are waiting to hear what screen there is, or that nothing will ever show their windows
 void programs_answer(void);
 // Drop those that are bad
 void programs_check(void);
 
 // ---- window.c ----
+// What someone's doing in a window. There can be several people at one viewer, each using another window
+struct used {
+	u8 held[256 / 8]; // which keys are (a bit for each)
+	u8 again; // the last of those that was pressed, if it still is (0: it isn't)
+	u64 again_at; // when it's to be said again
+	u32 modifiers; // SESSION_MODIFIER_*
+	bool mouse; // it's in here
+	u32 buttons;
+	int x, y;
+};
+
 struct window {
 	struct window *next;
 	struct program *program;
@@ -68,6 +81,7 @@ struct window {
 	char title[64];
 	struct xwm_surface_size_limits limits;
 	bool keyboard; // it's been told that keys are for it
+	struct used used;
 };
 
 extern struct window *windows;
@@ -136,7 +150,8 @@ void viewers_update(void);
 // ---- input.c ----
 // Any of the messages that aren't about the connection. (size: how much of it there is here)
 void input_message(struct viewer *v, u32 type, const u8 *message, size_t size);
+// Say again that a key is held, if it's time to. false: none is. (Or call this every few hundredths of a second)
+bool input_again(void);
 void input_forget_viewer(const struct viewer *v);
-void input_forget_window(const struct window *w);
 
 #endif
