@@ -97,7 +97,7 @@ bool program_idle(const struct program *p){
 
 void programs_answer(void){
 	const struct viewer *v = viewer_ready();
-	if(v == NULL && (viewers_any(true) || viewers_any(false))){
+	if(v == NULL && (viewers_any(true) || viewers_any(false) || engine_expected())){
 		return; // (one hasn't said yet)
 	}
 	for(struct program *p = programs; p != NULL; p = p->next){

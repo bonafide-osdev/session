@@ -156,6 +156,8 @@ void viewer_packet(struct viewer *v, const graphics_data *p, size_t size);
 void viewer_gone(struct viewer *v);
 // Is there one ? engine: that's the graphics engine, or that isn't
 bool viewers_any(bool engine);
+// The graphics engine has gone, and there could be another soon
+bool engine_expected(void);
 // One whose screen's size is known (NULL: there isn't one yet)
 const struct viewer *viewer_ready(void);
 void viewers_window(struct window *w); // there's a new one

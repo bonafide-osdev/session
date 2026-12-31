@@ -29,14 +29,45 @@ union packet {
 	} auth;
 };
 
-// Someone's coming, so this machine's screens should show the windows. (If it has any: it's only there in a graphics mode)
-static void client_add(cap_id cap){
-	program_add(cap);
+// This machine's screens should show the windows. (If it has any: it's only there in a graphics mode)
+static void find_engine(void){
 	if(!viewers_any(true)){
 		const cap_id engine = auth_get_service(GRAPHICS_SERVICE);
 		if(engine.id != CAP_ALL){
 			viewer_add(engine, true);
 		}
+	}
+}
+
+static void client_add(cap_id cap){
+	program_add(cap);
+	find_engine();
+}
+
+// If it stops, it's started again. (It isn't if that happens too often, but someone could do it later)
+#define ENGINE_SOON 1000 // (100ths of a second, as these all are) how long that could take
+#define LOOK_SOON 50 // how often to look for it until then
+#define LOOK_LATER 500 // and after that
+static u64 engine_gone_at = 0; // (0: it hasn't)
+static u64 looked_at = 0;
+
+static u64 now(void){
+	u64 time = 0;
+	get_time(&time);
+	return time;
+}
+
+bool engine_expected(void){
+	return engine_gone_at != 0 && now() - engine_gone_at < ENGINE_SOON;
+}
+
+static void look_for_engine(void){
+	if(engine_gone_at != 0 && now() - looked_at >= (engine_expected() ? LOOK_SOON : LOOK_LATER)){
+		looked_at = now();
+		find_engine();
+	}
+	if(viewers_any(true)){
+		engine_gone_at = 0;
 	}
 }
 
@@ -60,16 +91,21 @@ static void cap_gone(cap_id cap){
 	if(program != NULL){
 		program_gone(program);
 	}else if(viewer != NULL){
+		if(viewer->engine){
+			engine_gone_at = looked_at = now();
+		}
 		viewer_gone(viewer);
 	}
 }
 
 // ---- Time ----
-// A thread sends us a message every TICK, but only while a key's held. It waits for us to ask for each. (That isn't with a
+// A thread sends us a message every TICK, but only while a key's held (or a slower one, if we're looking for the graphics engine). It waits for us to ask for each. (That isn't with a
 // message, as we get every one that's for this program)
 #define TICK 20 // (ms)
+#define TICK_ENGINE 500
 static cap_id ticks[2]; // (ours, and the thread's)
-static bool tick_asked = false; // (tick_lock is for this)
+static bool tick_asked = false; // (tick_lock is for these)
+static u32 tick_time = TICK;
 static pthread_mutex_t tick_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tick_wanted = PTHREAD_COND_INITIALIZER;
 
@@ -84,8 +120,9 @@ static void *send_ticks(void *unused){
 			pthread_cond_wait(&tick_wanted, &tick_lock);
 		}
 		tick_asked = false;
+		const u32 time = tick_time;
 		pthread_mutex_unlock(&tick_lock);
-		thread_sleep(TICK);
+		thread_sleep(time);
 		ipc_reply(ticks[1], &nothing, sizeof(nothing), NULL, 0);
 	}
 	return NULL;
@@ -100,10 +137,12 @@ static void ticks_start(void){
 }
 
 static void ticks_update(void){
-	if(!ticking && input_again()){
+	const bool again = input_again();
+	if(!ticking && (again || engine_gone_at != 0)){
 		ticking = true;
 		pthread_mutex_lock(&tick_lock);
 		tick_asked = true;
+		tick_time = again ? TICK : TICK_ENGINE;
 		pthread_cond_signal(&tick_wanted);
 		pthread_mutex_unlock(&tick_lock);
 	}
@@ -134,6 +173,7 @@ int main(void){
 		const size_t size = ipc_recv(&from, &p, sizeof(p), NULL, 0, true);
 		if(size > 0 && from.id == ticks[0].id){
 			ticking = false;
+			look_for_engine();
 		}else if(size >= sizeof(p.header)){
 			handle_message(from, &p, size);
 		}else if(size == 0 && from.id != CAP_ALL){
