@@ -172,4 +172,7 @@ void input_message(struct viewer *v, u32 type, const u8 *message, size_t size);
 bool input_again(void);
 void input_forget_viewer(const struct viewer *v);
 
+// ---- remote.c ----
+void remote_start(void);
+
 #endif
