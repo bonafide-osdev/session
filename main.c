@@ -12,6 +12,7 @@
 #include "sys/os.h"
 #include "extra/diag.h"
 #include "auth/auth.h"
+#include "vfs/file.h"
 
 #include "session.h"
 
@@ -108,6 +109,13 @@ static void ticks_update(void){
 	}
 }
 
+// Some can come while we wait for something else from auth. (They have to be known before they say anything)
+static void clients_kept(void){
+	for(auth_service_cap kept; auth_kept_client(&kept);){
+		client_add(kept.cap);
+	}
+}
+
 int main(void){
 	set_description("session");
 	if(!auth_init_connect() || !auth_offer_service(SESSION_SERVICE)){
@@ -115,7 +123,10 @@ int main(void){
 	}
 	printf("SESSION: started\n");
 	remote_start();
+	vfs_files_for_libc();
+	auth_restore_lock_time();
 	ticks_start();
+	clients_kept();
 	bool used = false;
 	while(!used || programs_any() || viewers_any(false)){
 		static union packet p;
@@ -130,10 +141,7 @@ int main(void){
 		}else{
 			yield(); // (NPM's doesn't wait)
 		}
-		// (some can come while we wait for something else from auth)
-		for(auth_service_cap kept; auth_kept_client(&kept);){
-			client_add(kept.cap);
-		}
+		clients_kept();
 		used = used || programs_any() || viewers_any(false);
 		programs_answer();
 		programs_check();

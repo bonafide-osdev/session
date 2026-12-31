@@ -4,7 +4,7 @@ ASM_CODE =
 CLEAN =
 ALL_TARGETS =
 
-LDOPTS = $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
-ALL_OBJS = $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
+LDOPTS = $(STAGING)/lib/libvfs.a $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
+ALL_OBJS = $(STAGING)/lib/libvfs.a $(STAGING)/lib/libauth.a $(STAGING)/lib/libdraw.a
 
 include $(BUILD_HELPERS)/Makefile.user
