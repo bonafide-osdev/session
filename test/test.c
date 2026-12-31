@@ -45,6 +45,7 @@ struct picture {
 	int held_by; // which viewer they were pressed at
 	bool settled; // every viewer has what was last shown
 	u32 shown_width, shown_height;
+	bool full, full_known; // it asked to have all of the screen (or not to), and no viewer has said anything since
 };
 
 static struct fake_program {
@@ -71,10 +72,13 @@ static struct fake_viewer {
 		u32 width, height, next_width, next_height, rows;
 		draw_colour *pixels, *next;
 		char title[64];
+		bool full;
 	} window[PROGRAMS * NUMBERS + 30];
 } viewers[VIEWERS];
 
 static u32 next_cap = 1;
+static bool expected = false; // there could be another engine soon
+static u32 fulls, waited;
 static u32 frames, events, compared, slots_drawn, slots_sent;
 
 static struct fake_program *program_of(u32 cap){
@@ -174,6 +178,14 @@ static void told(struct fake_viewer *v){
 				case XWM_MSG_SURFACE_TITLE:
 					memcpy(w->title, data + 4, sizeof(w->title));
 					break;
+				case XWM_MSG_SURFACE_FULLSCREEN: {
+					struct xwm_surface_fullscreen full;
+					memcpy(&full, data, sizeof(full));
+					if(w->pixels == NULL) failed("it's to have all of the screen, and there's no picture of it yet");
+					w->full = full.fullscreen;
+					fulls++;
+					break;
+				}
 				case XWM_MSG_FRAME: take_frame(w, data, h.payload_length); break;
 				case XWM_MSG_SURFACE_DECORATION: case XWM_MSG_SURFACE_SIZE_LIMITS: break;
 				default: failed("a viewer was told something that isn't for it");
@@ -344,8 +356,15 @@ bool ipc_reply(cap_id cap, void *message, size_t size, cap_id *transfer, size_t 
 		}
 	}else if(p == NULL || h->type != SESSION_HELLO){
 		failed("it said something that isn't in the protocol");
+	}else if(((const session_hello *)message)->version == 0 && expected){
+		failed("a program was told that there's no screen, and there could be one soon");
 	}
 	return true;
+}
+
+// ---- What's in main.c ----
+bool engine_expected(void){
+	return expected;
 }
 
 // ---- What the programs do ----
@@ -531,6 +550,13 @@ static void program_step(void){
 			say(p, SESSION_LIMITS, &m, sizeof(m));
 			break;
 		}
+		case 12: {
+			session_full m = { .window = number, .full = one_in(2) };
+			w->full = m.full;
+			w->full_known = true;
+			say(p, SESSION_FULL, &m, sizeof(m));
+			break;
+		}
 		case 5: case 6: case 7: case 8: case 9: case 10: case 11:
 			w->seen = true;
 			w->settled = false;
@@ -568,7 +594,9 @@ static void viewer_says(struct fake_viewer *v, u32 type, const void *payload, u3
 	const struct xwm_msg_header h = { type, length };
 	memcpy(out, &h, sizeof(h));
 	memcpy(out + sizeof(h), payload, length);
-	if(v == &viewers[0] && one_in(400)){ // this one gets it wrong
+	const bool wrong = v == &viewers[0] && one_in(400);
+	for(int i = 0; (wrong || type == XWM_MSG_SURFACE_CONFIGURE) && i < PROGRAMS; i++) for(int j = 1; j <= NUMBERS; j++) programs[i].window[j].full_known = false;
+	if(wrong){ // this one gets it wrong
 		v->wrong = true;
 		for(int i = between(1, 6); i > 0; i--) out[rand() % (sizeof(h) + length)] = rand();
 	}
@@ -580,9 +608,10 @@ static void viewer_step(void){
 	stepping = between(0, VIEWERS - 1);
 	struct fake_viewer *v = &viewers[stepping];
 	if(v->cap == 0){
-		if(!one_in(20)) return;
+		if(!one_in(20) || (expected && !one_in(30))) return;
 		v->cap = next_cap++;
 		viewer_add((cap_id){ v->cap }, v == &viewers[0]);
+		expected = expected && v != &viewers[0];
 		viewers_update();
 		return;
 	}
@@ -694,6 +723,7 @@ static void compare(void){
 			if(real->drawing && !w->settled) continue;
 			if(s->pixels == NULL || s->next != NULL || s->width != w->shown_width || s->height != w->shown_height) failed("a window has the wrong size");
 			for(size_t at = 0; at < (size_t)s->width * s->height; at++) if(s->pixels[at] != (w->shown[at] | 0xFF000000u)) failed("a window has the wrong pixels");
+			if(w->full_known && !real->drawing && s->full != w->full) failed("a viewer doesn't know if a window's to have all of the screen");
 			compared++;
 		}
 		if(there != 0) failed("a viewer has a window that's gone");
@@ -704,6 +734,17 @@ static void compare(void){
 	}
 }
 
+static void gone(struct fake_viewer *v, struct fake_program *p){
+	for(int i = 0; v != NULL && i < VIEWERS; i++) if(v[i].cap != 0){
+		v[i].wrong = true;
+		viewer_gone(viewer_find((cap_id){ v[i].cap }));
+	}
+	if(p != NULL && p->cap != 0){
+		p->wrong = true;
+		program_gone(program_find((cap_id){ p->cap }));
+	}
+}
+
 int main(int argc, char **argv){
 	if(argc != 3) return 2;
 	srand(atoi(argv[1]));
@@ -711,6 +752,16 @@ int main(int argc, char **argv){
 		if(one_in(3)) viewer_step();
 		else program_step();
 		now += one_in(2);
+		if(one_in(5000)){ // the engine's gone, and so has everyone else. And there's a new program
+			gone(viewers, NULL);
+			gone(NULL, &programs[1]);
+			expected = true;
+		}
+		if(expected && one_in(300)){ // it isn't coming
+			for(int i = 0; i < PROGRAMS; i++) waited += programs[i].cap != 0 && !program_find((cap_id){ programs[i].cap })->answered;
+			expected = false;
+			programs_answer();
+		}
 		input_again();
 		viewers_update();
 		programs_check();
@@ -718,17 +769,11 @@ int main(int argc, char **argv){
 		if(one_in(200)) compare();
 	}
 	compare();
-	for(int i = 0; i < PROGRAMS; i++) if(programs[i].cap != 0){
-		programs[i].wrong = true;
-		program_gone(program_find((cap_id){ programs[i].cap }));
-	}
-	for(int i = 0; i < VIEWERS; i++) if(viewers[i].cap != 0){
-		viewers[i].wrong = true;
-		viewer_gone(viewer_find((cap_id){ viewers[i].cap }));
-	}
+	for(int i = 0; i < PROGRAMS; i++) gone(NULL, &programs[i]);
+	gone(viewers, NULL);
 	for(int i = 0; i < 64; i++) if(memories[i].ours != 0) failed("some memory's still shared");
 	if(slots_drawn == 0 || slots_sent == 0) failed("nothing went through shared memory");
-	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0) failed("nothing was tried, or a window is left");
+	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0 || fulls == 0 || waited == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
 	return 0;
 }
