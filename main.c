@@ -114,6 +114,7 @@ int main(void){
 		return 1; // (there's one already: two programs can both find that there isn't one, and start it)
 	}
 	printf("SESSION: started\n");
+	remote_start();
 	ticks_start();
 	bool used = false;
 	while(!used || programs_any() || viewers_any(false)){
