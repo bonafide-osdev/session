@@ -36,6 +36,9 @@ struct program {
 	bool hello; // it's said that (or it might not be a program)
 	bool answered; // and it's been told what screen there is
 	bool bad; // it's to be dropped
+	cap_id shared_cap;
+	const u8 *shared; // the memory that it can put pixels in (NULL: there isn't any)
+	bool asked; // it's asked for that
 	char *copying; // what it's copying, until it's all here
 	u32 copy_total, copy_at;
 	int waiting; // how many events it hasn't taken yet
@@ -93,6 +96,7 @@ struct window *window_with_id(u32 id);
 bool window_make(struct program *p, const session_window *m);
 bool window_size(struct window *w, u32 width, u32 height);
 bool window_draw(struct window *w, const session_draw *m, size_t pixels, bool fill);
+bool window_draw_shared(struct window *w, const session_draw_shared *m);
 void window_show(struct window *w);
 void window_close(struct window *w);
 void windows_gone(const struct program *p);
@@ -106,7 +110,7 @@ bool copy_take(struct program *p, const session_text *m, size_t size);
 bool copy_give(const struct program *p, const session_paste *m);
 
 // ---- viewer.c ----
-#define VIEWER_OUT (64 * 1024)
+#define VIEWER_OUT (128 * 1024)
 #define VIEWER_KEEP 256 // the most of a message that we need
 
 // What a viewer knows about a window
@@ -131,7 +135,11 @@ struct viewer {
 	int width, height; // its screen (0: it hasn't said)
 	int waiting; // how many packets it hasn't taken yet
 	u8 out[VIEWER_OUT]; // what else there is to send
-	size_t out_length;
+	size_t out_at, out_length; // (from one to the other)
+	bool asked; // to share memory
+	cap_id shared_cap;
+	u8 *shared; // (NULL: we don't)
+	u32 slot; // which is next
 	struct view *views; // (the next one that gets a turn is first)
 	struct { // the message that it's sending
 		struct xwm_msg_header header;

@@ -15,6 +15,7 @@
 #include "session.h"
 
 #define ENOUGH 16384 // when there's this much to send, more can wait
+#define ENOUGH_SHARED 65536 // (if it's in memory that we share)
 #define SLICE 16384 // about how many bytes of pixels are in one message
 #define PIXEL_FORMAT 1 // (WL_SHM_FORMAT_XRGB8888)
 
@@ -157,6 +158,9 @@ void viewer_gone(struct viewer *v){
 		v->views = view->next;
 		free(view);
 	}
+	if(v->shared != NULL){
+		cap_destroy(v->shared_cap);
+	}
 	cap_destroy(v->cap);
 	free(v);
 }
@@ -270,26 +274,51 @@ static bool fill(struct viewer *v){
 	return false;
 }
 
-static void update(struct viewer *v){
+// The graphics engine is always on this machine, so what's long can be in memory that we share. (It says if it can some time
+// after this)
+static void ask_to_share(struct viewer *v){
+	graphics_packet m = { GRAPHICS_SHARE, 0 };
+	if(v->engine && !v->asked && v->out_length > GRAPHICS_DATA_MAX){
+		v->asked = ipc_reply(v->cap, &m, sizeof(m), NULL, 0);
+	}
+}
+
+// The next part of what there is
+static bool send(struct viewer *v){
+	const size_t most = (v->shared != NULL) ? GRAPHICS_SLOT_SIZE : GRAPHICS_DATA_MAX, left = v->out_length - v->out_at;
+	const size_t size = (left < most) ? left : most;
+	const u8 *from = v->out + v->out_at;
+	v->out_at += size;
+	if(v->shared != NULL){ // (each slot is used in turn, so this one's been dealt with)
+		graphics_data_shared m = { { GRAPHICS_DATA_SHARED, sizeof(m) - sizeof(m.header) }, v->slot, size };
+		memcpy(v->shared + v->slot * GRAPHICS_SLOT_SIZE, from, size);
+		v->slot = (v->slot + 1) % GRAPHICS_SLOTS;
+		return ipc_reply(v->cap, &m, sizeof(m), NULL, 0);
+	}
 	struct {
 		graphics_packet header;
 		u8 data[GRAPHICS_DATA_MAX];
 	} m;
+	m.header = (graphics_packet){ GRAPHICS_DATA, size };
+	memcpy(m.data, from, size);
+	return ipc_reply(v->cap, &m, sizeof(m.header) + size, NULL, 0);
+}
+
+static void update(struct viewer *v){
 	while(!v->bad && v->waiting < GRAPHICS_DATA_WAITING){
-		while(v->attached && v->out_length < ENOUGH && fill(v));
-		const size_t size = (v->out_length < sizeof(m.data)) ? v->out_length : sizeof(m.data);
-		if(size == 0){
+		if(v->out_at == v->out_length){
+			v->out_at = v->out_length = 0;
+			while(v->attached && v->out_length < ((v->shared != NULL) ? ENOUGH_SHARED : ENOUGH) && fill(v));
+		}
+		if(v->out_at == v->out_length){
 			return;
 		}
-		m.header = (graphics_packet){ GRAPHICS_DATA, size };
-		memcpy(m.data, v->out, size);
-		if(!ipc_reply(v->cap, &m, sizeof(m.header) + size, NULL, 0)){
+		ask_to_share(v);
+		if(!send(v)){
 			bad(v, "isn't there");
 			return;
 		}
 		v->waiting++;
-		v->out_length -= size;
-		memmove(v->out, v->out + size, v->out_length);
 	}
 }
 
@@ -367,6 +396,9 @@ void viewer_packet(struct viewer *v, const graphics_data *p, size_t size){
 		if(!v->bad && !ipc_reply(v->cap, &taken, sizeof(taken), NULL, 0)){
 			bad(v, "isn't there");
 		}
+	}else if(p->header.type == GRAPHICS_SHARED && size == sizeof(graphics_shared) && v->engine && v->asked && v->shared == NULL){
+		v->shared = graphics_shared_memory((const graphics_shared *)p);
+		v->shared_cap = ((const graphics_shared *)p)->cap;
 	}else{
 		bad(v, "said something that isn't in the protocol");
 	}

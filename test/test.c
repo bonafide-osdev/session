@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sys/os.h"
 #include "session.h"
 
 #define PROGRAMS 4
@@ -50,6 +51,9 @@ static struct fake_program {
 	u32 cap; // (0: there isn't one)
 	bool wrong; // it's said something that it shouldn't have
 	int sent, events; // packets that aren't taken yet, each way
+	u8 *shared; // memory for its pixels
+	bool asked;
+	u32 slot;
 	struct picture window[NUMBERS + 1];
 } programs[PROGRAMS];
 
@@ -57,6 +61,9 @@ static struct fake_viewer {
 	u32 cap;
 	bool wrong, attached;
 	int waiting, sent;
+	int in_slot[GRAPHICS_DATA_WAITING]; // for each of those that are waiting: which slot it's in (-1: none)
+	bool wants; // it's been asked to share memory
+	u32 memory; // (its cap)
 	u8 in[4 * 1024 * 1024];
 	size_t in_size;
 	struct shown {
@@ -68,7 +75,7 @@ static struct fake_viewer {
 } viewers[VIEWERS];
 
 static u32 next_cap = 1;
-static u32 frames, events, compared;
+static u32 frames, events, compared, slots_drawn, slots_sent;
 
 static struct fake_program *program_of(u32 cap){
 	for(int i = 0; i < PROGRAMS; i++) if(cap != 0 && programs[i].cap == cap) return &programs[i];
@@ -224,8 +231,50 @@ static bool has_keyboard(const struct fake_program *p){
 	return has;
 }
 
+// ---- Memory that's shared ----
+static struct {
+	u32 ours, theirs; // (ours: the end of whoever made it. 0: there's nothing here)
+	void *memory;
+} memories[64];
+
+bool ipmm_create(cap_id cap, cap_id *caps, size_t size){
+	(void)cap;
+	for(int i = 0; i < 64 && !one_in(6); i++) if(memories[i].ours == 0){
+		memories[i].ours = caps[0].id = next_cap++;
+		memories[i].theirs = caps[1].id = next_cap++;
+		memories[i].memory = calloc(1, size);
+		return true;
+	}
+	return false;
+}
+
+bool ipmm_details(cap_id cap, pointer *address, size_t *size, bool *endian){
+	(void)endian;
+	for(int i = 0; i < 64; i++) if(cap.id != 0 && (memories[i].ours == cap.id || memories[i].theirs == cap.id)){
+		*address = (pointer)memories[i].memory;
+		*size = GRAPHICS_SLOT_SIZE * GRAPHICS_SLOTS;
+		return true;
+	}
+	return false;
+}
+
+static bool memory_gone(cap_id cap){
+	for(int i = 0; i < 64; i++) if(cap.id != 0 && (memories[i].ours == cap.id || memories[i].theirs == cap.id)){
+		free(memories[i].memory);
+		memories[i].ours = memories[i].theirs = 0;
+		return true;
+	}
+	return false;
+}
+
+u32 process_move(cap_id cap, u32 machine){
+	(void)machine;
+	return (cap.id == 0 && one_in(6)) ? MOVE_NO_MACHINE : MOVE_FAILED;
+}
+
 // ---- What the kernel does ----
 bool cap_destroy(cap_id cap){
+	if(memory_gone(cap)) return true;
 	struct fake_program *p = program_of(cap.id);
 	struct fake_viewer *v = viewer_of(cap.id);
 	if(p != NULL){
@@ -260,9 +309,28 @@ bool ipc_reply(cap_id cap, void *message, size_t size, cap_id *transfer, size_t 
 		event(p, message);
 	}else if(v != NULL && h->type == GRAPHICS_DATA){
 		if(++v->waiting > GRAPHICS_DATA_WAITING) failed("a viewer has too many packets");
+		v->in_slot[v->waiting - 1] = -1;
 		memcpy(v->in + v->in_size, (const u8 *)message + sizeof(*h), h->data_length);
 		v->in_size += h->data_length;
 		told(v);
+	}else if(v != NULL && h->type == GRAPHICS_DATA_SHARED){
+		const graphics_data_shared *m = message;
+		pointer from;
+		size_t most;
+		if(++v->waiting > GRAPHICS_DATA_WAITING) failed("a viewer has too many packets");
+		if(!ipmm_details((cap_id){ v->memory }, &from, &most, NULL) || m->slot >= GRAPHICS_SLOTS || m->length > GRAPHICS_SLOT_SIZE || m->length == 0) failed("it's in memory that isn't shared");
+		for(int i = 0; i < v->waiting - 1; i++) if(v->in_slot[i] == (int)m->slot) failed("a slot was used again before what was in it was taken");
+		v->in_slot[v->waiting - 1] = m->slot;
+		memcpy(v->in + v->in_size, (const u8 *)from + m->slot * GRAPHICS_SLOT_SIZE, m->length);
+		v->in_size += m->length;
+		slots_sent++;
+		told(v);
+	}else if(v != NULL && h->type == GRAPHICS_SHARE){
+		if(v != &viewers[0] || v->wants) failed("it can't share memory with a viewer that could be anywhere, or it asked twice");
+		v->wants = true;
+	}else if(p != NULL && h->type == GRAPHICS_SHARED){
+		if(!p->asked) failed("it wants to share memory, and it wasn't asked");
+		p->shared = graphics_shared_memory(message);
 	}else if(p != NULL && h->type == SESSION_PASTED){
 		const session_text *m = message;
 		const u32 there = size - sizeof(*m);
@@ -291,16 +359,20 @@ static void say(struct fake_program *p, u32 type, void *packet, size_t size){
 	}
 }
 
+static int least(int a, int b){
+	return (a < b) ? a : b;
+}
+
 static void draw(struct fake_program *p, u32 number){
 	static struct {
 		session_draw m;
 		u32 pixels[SESSION_PIXELS];
 	} d;
 	struct picture *w = &p->window[number];
-	const bool fill = one_in(3);
+	const bool fill = one_in(3), share = !fill && p->shared != NULL && !one_in(3);
 	const int x = between(0, w->width - 1), y = between(0, w->height - 1);
-	const int width = between(1, fill ? (int)w->width - x : (int)w->width - x < 32 ? (int)w->width - x : 32);
-	const int height = between(1, fill ? (int)w->height - y : (int)w->height - y < 32 ? (int)w->height - y : 32);
+	const int width = between(1, (fill || share) ? (int)w->width - x : (int)w->width - x < 32 ? (int)w->width - x : 32);
+	const int height = between(1, share ? least((int)w->height - y, SESSION_PIXELS_SHARED / width) : fill ? (int)w->height - y : (int)w->height - y < 32 ? (int)w->height - y : 32);
 	d.m.window = number;
 	d.m.x = x;
 	d.m.y = y;
@@ -309,8 +381,17 @@ static void draw(struct fake_program *p, u32 number){
 	const u32 colour = rand();
 	for(int j = 0; j < height; j++) for(int i = 0; i < width; i++){
 		const u32 c = fill ? colour : (u32)rand();
-		if(!fill || (i == 0 && j == 0)) d.m.pixels[fill ? 0 : j * width + i] = c;
+		if(share) ((u32 *)(p->shared + p->slot * GRAPHICS_SLOT_SIZE))[j * width + i] = c;
+		else if(!fill || (i == 0 && j == 0)) d.m.pixels[fill ? 0 : j * width + i] = c;
 		w->drawn[(size_t)(y + j) * w->width + x + i] = c;
+	}
+	if(share){
+		session_draw_shared m = { .window = number, .x = x, .y = y, .width = width, .height = height, .slot = p->slot };
+		say(p, SESSION_DRAW_SHARED, &m, sizeof(m));
+		memset(p->shared + p->slot * GRAPHICS_SLOT_SIZE, 0x55, width * height * 4); // (it's ours again)
+		p->slot = (p->slot + 1) % GRAPHICS_SLOTS;
+		slots_drawn++;
+		return;
 	}
 	say(p, fill ? SESSION_FILL : SESSION_DRAW, &d, sizeof(d.m) + (fill ? 1 : width * height) * 4);
 }
@@ -364,14 +445,25 @@ static void program_step(void){
 		program_gone(program_find((cap_id){ p->cap }));
 		return;
 	}
-	if(p == &programs[0] && one_in(100)){ // this one gets it wrong
+	if(p == &programs[0] && one_in(40)){ // this one gets it wrong
 		union {
 			graphics_packet h;
 			u32 words[40];
 		} m;
 		for(int i = 0; i < 40; i++) m.words[i] = one_in(2) ? (u32)between(0, 9) : (u32)rand();
 		p->wrong = true;
-		const u32 type = between(SESSION_HELLO, SESSION_PASTE + 1);
+		const u32 type = between(SESSION_HELLO, SESSION_DRAW_SHARED + 1);
+		if(type == SESSION_DRAW_SHARED){ // it's outside of the memory, or the window, or there isn't any
+			session_draw_shared d = { .window = number, .width = 1, .height = 1 };
+			const int how = (p->shared == NULL && one_in(2)) ? 4 : between(0, 3); // (4: there isn't any)
+			if(how == 0) d.slot = one_in(2) ? GRAPHICS_SLOTS : (u32)rand() + GRAPHICS_SLOTS;
+			if(how == 1) d.x = w->width;
+			if(how == 2) d.height = 0;
+			if(how == 3) d.y = between(w->height, 65535);
+			say(p, type, &d, sizeof(d));
+			if(p->cap != 0) failed("it can draw what isn't in the memory, or outside of the window");
+			return;
+		}
 		if(type == SESSION_COPY) m.words[3] = SESSION_COPY_MAX + 1; // (or we wouldn't know what's copied now)
 		paste_at = m.words[2];
 		if(type == SESSION_COPY && one_in(2)){ // there's more than it says
@@ -384,6 +476,13 @@ static void program_step(void){
 		say(p, type, &m, 4 * between(2, 40));
 		// (it could have been all right, but we don't know what's in there now)
 		if(p->cap != 0) program_gone(program_find((cap_id){ p->cap }));
+		return;
+	}
+	if(!p->asked && one_in(30)){
+		graphics_packet m;
+		p->asked = true;
+		p->sent--; // (this isn't answered like the others)
+		say(p, GRAPHICS_SHARE, &m, sizeof(m));
 		return;
 	}
 	if(one_in(40)){
@@ -497,6 +596,17 @@ static void viewer_step(void){
 		programs_answer();
 		return;
 	}
+	if(v->wants && v->memory == 0 && one_in(3)){
+		cap_id caps[2] = { { 0 }, { 0 } };
+		graphics_shared m = { .header = { GRAPHICS_SHARED, sizeof(m) - sizeof(graphics_packet) } };
+		if(ipmm_create((cap_id){ v->cap }, caps, GRAPHICS_SLOT_SIZE * GRAPHICS_SLOTS)) m.cap = caps[1];
+		v->memory = (m.cap.id != 0) ? m.cap.id : ~0u;
+		graphics_data *exact = malloc(sizeof(m));
+		memcpy(exact, &m, sizeof(m));
+		viewer_packet(viewer_find((cap_id){ v->cap }), exact, sizeof(m));
+		free(exact);
+		return;
+	}
 	if(one_in(3000)){
 		v->wrong = true;
 		viewer_gone(viewer_find((cap_id){ v->cap }));
@@ -556,6 +666,7 @@ static void take_step(bool all){
 			graphics_data *p = malloc(sizeof(taken));
 			memcpy(p, &taken, sizeof(taken));
 			v->waiting--;
+			memmove(v->in_slot, v->in_slot + 1, sizeof(v->in_slot) - sizeof(v->in_slot[0]));
 			viewer_packet(viewer_find((cap_id){ v->cap }), p, sizeof(taken));
 			free(p);
 			viewers_update();
@@ -615,6 +726,8 @@ int main(int argc, char **argv){
 		viewers[i].wrong = true;
 		viewer_gone(viewer_find((cap_id){ viewers[i].cap }));
 	}
+	for(int i = 0; i < 64; i++) if(memories[i].ours != 0) failed("some memory's still shared");
+	if(slots_drawn == 0 || slots_sent == 0) failed("nothing went through shared memory");
 	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
 	return 0;

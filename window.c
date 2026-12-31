@@ -90,25 +90,46 @@ bool window_size(struct window *w, u32 width, u32 height){
 	return true;
 }
 
+static bool is_inside(const struct window *w, struct part p){
+	return p.width > 0 && p.height > 0 && (u32)p.x + p.width <= w->picture.width && (u32)p.y + p.height <= w->picture.height;
+}
+
+static void put_pixels(struct window *w, struct part p, const u32 *pixels){
+	for(int y = 0; y < p.height; y++){
+		draw_colour *to = w->picture.pixels + (size_t)(p.y + y) * w->picture.row + p.x;
+		const u32 *from = pixels + (size_t)y * p.width;
+		for(int x = 0; x < p.width; x++){
+			to[x] = from[x] | SOLID;
+		}
+	}
+}
+
+static void changed(struct window *w, struct part p){
+	w->drawing = true;
+	parts_add(&w->changed, p);
+}
+
 bool window_draw(struct window *w, const session_draw *m, size_t pixels, bool fill){
 	const struct part p = { m->x, m->y, m->width, m->height };
-	if(p.width == 0 || p.height == 0 || (u32)p.x + p.width > w->picture.width || (u32)p.y + p.height > w->picture.height ||
-			pixels != (fill ? 1 : (size_t)p.width * p.height)){
+	if(!is_inside(w, p) || pixels != (fill ? 1 : (size_t)p.width * p.height)){
 		return false;
 	}
 	if(fill){
 		draw_fill(&w->picture, p.x, p.y, p.width, p.height, m->pixels[0] | SOLID);
 	}else{
-		for(int y = 0; y < p.height; y++){
-			draw_colour *to = w->picture.pixels + (size_t)(p.y + y) * w->picture.row + p.x;
-			const u32 *from = m->pixels + (size_t)y * p.width;
-			for(int x = 0; x < (int)p.width; x++){
-				to[x] = from[x] | SOLID;
-			}
-		}
+		put_pixels(w, p, m->pixels);
 	}
-	w->drawing = true;
-	parts_add(&w->changed, p);
+	changed(w, p);
+	return true;
+}
+
+bool window_draw_shared(struct window *w, const session_draw_shared *m){
+	const struct part p = { m->x, m->y, m->width, m->height };
+	if(w->program->shared == NULL || m->slot >= GRAPHICS_SLOTS || !is_inside(w, p) || (size_t)p.width * p.height > SESSION_PIXELS_SHARED){
+		return false;
+	}
+	put_pixels(w, p, (const u32 *)(w->program->shared + m->slot * GRAPHICS_SLOT_SIZE));
+	changed(w, p);
 	return true;
 }
 
