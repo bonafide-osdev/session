@@ -45,6 +45,9 @@ static void unlink_program(struct program *p){
 void program_gone(struct program *p){
 	unlink_program(p);
 	windows_gone(p);
+	if(p->shared != NULL){
+		cap_destroy(p->shared_cap);
+	}
 	cap_destroy(p->cap);
 	free(p->copying);
 	free(p);
@@ -118,6 +121,7 @@ static bool about_window(struct program *p, const void *packet, size_t size){
 		session_size size;
 		session_limits limits;
 		session_draw draw;
+		session_draw_shared shared;
 	} *m = packet;
 	const u32 type = m->header.type;
 	struct window *w = (size >= sizeof(m->about)) ? window_of(p, m->about.window) : NULL;
@@ -140,6 +144,8 @@ static bool about_window(struct program *p, const void *packet, size_t size){
 		viewers_limits(w);
 	}else if((type == SESSION_DRAW || type == SESSION_FILL) && size > sizeof(m->draw) && (size - sizeof(m->draw)) % sizeof(draw_colour) == 0){
 		return window_draw(w, &m->draw, (size - sizeof(m->draw)) / sizeof(draw_colour), type == SESSION_FILL);
+	}else if(type == SESSION_DRAW_SHARED && size == sizeof(m->shared)){
+		return window_draw_shared(w, &m->shared);
 	}else if(type == SESSION_SHOW && size == sizeof(m->about)){
 		window_show(w);
 	}else if(type == SESSION_CLOSE && size == sizeof(m->about)){
@@ -178,6 +184,9 @@ void program_packet(struct program *p, const void *packet, size_t size){
 	}else if(header->type == GRAPHICS_TAKEN && size == sizeof(*header) && p->waiting > 0){
 		p->waiting--;
 		send_events(p);
+	}else if(p->answered && header->type == GRAPHICS_SHARE && size == sizeof(*header) && !p->asked){
+		p->asked = true;
+		p->shared = graphics_share(p->cap, &p->shared_cap);
 	}else if(p->answered && program_says(p, packet, size)){
 		p->bad = !ipc_reply(p->cap, &taken, sizeof(taken), NULL, 0);
 	}else{
