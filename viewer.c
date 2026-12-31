@@ -71,6 +71,7 @@ static void add_view(struct viewer *v, struct window *w){
 	view->window = w;
 	view->id = w->id;
 	view->whole = true;
+	view->filled = !w->full;
 	view->width = w->picture.width;
 	view->height = w->picture.height;
 	view->next = v->views;
@@ -112,6 +113,15 @@ void viewers_limits(const struct window *w){
 		struct view *view = view_of(v, w);
 		if(view != NULL){
 			view->limited = false;
+		}
+	}
+}
+
+void viewers_full(const struct window *w){
+	for(struct viewer *v = viewers; v != NULL; v = v->next){
+		struct view *view = view_of(v, w);
+		if(view != NULL){
+			view->filled = false;
 		}
 	}
 }
@@ -233,6 +243,10 @@ static bool say_next(struct viewer *v, struct view *view){
 			view->width = w->picture.width;
 			view->height = w->picture.height;
 		}
+	}else if(!view->filled){ // (it has a picture by now, so there's a size for it to go back to)
+		const struct xwm_surface_fullscreen full = { view->id, w->full };
+		say(v, XWM_MSG_SURFACE_FULLSCREEN, &full, sizeof(full));
+		view->filled = true;
 	}else if(view->parts.count > 0){
 		struct part *p = &view->parts.part[0];
 		const int rows = say_rows(v, view, *p, false);

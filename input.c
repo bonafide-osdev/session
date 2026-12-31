@@ -219,7 +219,7 @@ static void on_pointer(struct viewer *v, struct window *w, const struct xwm_inpu
 
 // ---- What size windows are, and who the keyboard is for ----
 static void on_configure(struct viewer *v, struct window *w, const struct xwm_surface_configure *m){
-	enum { activated = 4 }; // (as xdg_toplevel has them)
+	enum { fullscreen = 2, activated = 4 }; // (as xdg_toplevel has them)
 	const bool active = m->state & xwm_configure_state_bit(activated);
 	struct view *view = view_of(v, w);
 	if(active){
@@ -230,11 +230,13 @@ static void on_configure(struct viewer *v, struct window *w, const struct xwm_su
 	}
 	set_keyboard(w, active);
 	// (it often only says what size it's showing, which the program could have changed since then)
+	const bool full = (m->state & xwm_configure_state_bit(fullscreen)) != 0, same = view == NULL || !view->filled || full == w->full;
 	if(view != NULL && m->width > 0 && m->height > 0 && m->width <= SESSION_SIZE_MAX && m->height <= SESSION_SIZE_MAX &&
-			(m->width != view->width || m->height != view->height)){
+			(m->width != view->width || m->height != view->height || !same)){
+		w->full = same ? w->full : full;
 		view->width = m->width;
 		view->height = m->height;
-		tell(w, SESSION_EVENT_SIZE, 0, false, m->width, m->height, true);
+		tell(w, SESSION_EVENT_SIZE, 0, w->full, m->width, m->height, true);
 	}
 }
 

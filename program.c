@@ -120,6 +120,7 @@ static bool about_window(struct program *p, const void *packet, size_t size){
 		session_title title;
 		session_size size;
 		session_limits limits;
+		session_full full;
 		session_draw draw;
 		session_draw_shared shared;
 	} *m = packet;
@@ -142,6 +143,9 @@ static bool about_window(struct program *p, const void *packet, size_t size){
 		}
 		w->limits = (struct xwm_surface_size_limits){ w->id, l->least_width, l->least_height, l->most_width, l->most_height };
 		viewers_limits(w);
+	}else if(type == SESSION_FULL && size == sizeof(m->full)){
+		w->full = m->full.full != 0;
+		viewers_full(w);
 	}else if((type == SESSION_DRAW || type == SESSION_FILL) && size > sizeof(m->draw) && (size - sizeof(m->draw)) % sizeof(draw_colour) == 0){
 		return window_draw(w, &m->draw, (size - sizeof(m->draw)) / sizeof(draw_colour), type == SESSION_FILL);
 	}else if(type == SESSION_DRAW_SHARED && size == sizeof(m->shared)){

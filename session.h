@@ -86,6 +86,7 @@ struct window {
 	char title[64];
 	struct xwm_surface_size_limits limits;
 	bool keyboard; // it's been told that keys are for it
+	bool full; // it has all of the screen (or it's to)
 	struct used used;
 };
 
@@ -120,6 +121,7 @@ struct view {
 	u32 id;
 	bool told; // it knows that there is one
 	bool titled, limited; // it has the last of these
+	bool filled; // and it knows if the window's to have all of the screen
 	bool whole; // it needs all of the picture
 	u32 row; // and this is where the rest of that starts
 	struct parts parts; // or only these
@@ -160,6 +162,7 @@ void viewers_window(struct window *w); // there's a new one
 void viewers_changed(const struct window *w, const struct parts *parts); // these parts of it. (NULL: all of it, and its size)
 void viewers_title(const struct window *w);
 void viewers_limits(const struct window *w);
+void viewers_full(const struct window *w);
 void viewers_window_gone(const struct window *w);
 struct view *view_of(struct viewer *v, const struct window *w);
 // Send them what they need, as far as they have room for it, and drop those that are bad
