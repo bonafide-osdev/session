@@ -1,6 +1,6 @@
 //              ---- viewer.c ----
 // this source code (making up part of the session)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Whatever shows the windows: the graphics engine, and any others. We keep what each still has to be told, and not the
@@ -163,6 +163,9 @@ void viewer_gone(struct viewer *v){
 	}
 	*at = v->next;
 	input_forget_viewer(v);
+	if(v->engine){ // (we can find that out by sending it something, before we're told)
+		engine_gone();
+	}
 	while(v->views != NULL){
 		struct view *view = v->views;
 		v->views = view->next;

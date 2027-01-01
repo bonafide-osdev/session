@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Scott Parlane
+// SPDX-FileCopyrightText: 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // All of the session but main.c, with the kernel's part done here. Some programs draw in their windows, and some viewers
@@ -78,6 +78,7 @@ static struct fake_viewer {
 
 static u32 next_cap = 1;
 static bool expected = false; // there could be another engine soon
+static u32 engines = 0, engines_gone = 0;
 static u32 fulls, waited;
 static u32 frames, events, compared, slots_drawn, slots_sent;
 
@@ -363,6 +364,10 @@ bool ipc_reply(cap_id cap, void *message, size_t size, cap_id *transfer, size_t 
 }
 
 // ---- What's in main.c ----
+void engine_gone(void){
+	engines_gone++;
+}
+
 bool engine_expected(void){
 	return expected;
 }
@@ -611,6 +616,7 @@ static void viewer_step(void){
 		if(!one_in(20) || (expected && !one_in(30))) return;
 		v->cap = next_cap++;
 		viewer_add((cap_id){ v->cap }, v == &viewers[0]);
+		engines += v == &viewers[0];
 		expected = expected && v != &viewers[0];
 		viewers_update();
 		return;
@@ -772,6 +778,7 @@ int main(int argc, char **argv){
 	for(int i = 0; i < PROGRAMS; i++) gone(NULL, &programs[i]);
 	gone(viewers, NULL);
 	for(int i = 0; i < 64; i++) if(memories[i].ours != 0) failed("some memory's still shared");
+	if(engines == 0 || engines_gone != engines) failed("an engine went, and nobody will look for another");
 	if(slots_drawn == 0 || slots_sent == 0) failed("nothing went through shared memory");
 	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0 || fulls == 0 || waited == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);

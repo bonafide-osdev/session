@@ -1,6 +1,6 @@
 //              ---- main.c ----
 // this source code (making up part of the session)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // A user's windows, which stay whatever is showing them. The first of their programs that wants one starts this
@@ -57,6 +57,10 @@ static u64 now(void){
 	return time;
 }
 
+void engine_gone(void){
+	engine_gone_at = looked_at = now();
+}
+
 bool engine_expected(void){
 	return engine_gone_at != 0 && now() - engine_gone_at < ENGINE_SOON;
 }
@@ -91,9 +95,6 @@ static void cap_gone(cap_id cap){
 	if(program != NULL){
 		program_gone(program);
 	}else if(viewer != NULL){
-		if(viewer->engine){
-			engine_gone_at = looked_at = now();
-		}
 		viewer_gone(viewer);
 	}
 }
