@@ -121,6 +121,7 @@ struct view {
 	u32 id;
 	bool told; // it knows that there is one
 	bool titled, limited; // it has the last of these
+	bool active; // the viewer's keyboard is for it
 	bool filled; // and it knows if the window's to have all of the screen
 	bool whole; // it needs all of the picture
 	u32 row; // and this is where the rest of that starts
