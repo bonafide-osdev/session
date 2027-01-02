@@ -73,13 +73,14 @@ static struct fake_viewer {
 		draw_colour *pixels, *next;
 		char title[64];
 		bool full;
+		bool active; // it last said that its keyboard is for this
 	} window[PROGRAMS * NUMBERS + 30];
 } viewers[VIEWERS];
 
 static u32 next_cap = 1;
 static bool expected = false; // there could be another engine soon
 static u32 engines = 0, engines_gone = 0;
-static u32 fulls, waited;
+static u32 fulls, waited, typed;
 static u32 frames, events, compared, slots_drawn, slots_sent;
 
 static struct fake_program *program_of(u32 cap){
@@ -647,7 +648,7 @@ static void viewer_step(void){
 		viewer_gone(viewer_find((cap_id){ v->cap }));
 		return;
 	}
-	const struct shown *w = &v->window[between(0, NUMBERS * PROGRAMS)];
+	struct shown *w = &v->window[between(0, NUMBERS * PROGRAMS)];
 	const u32 id = one_in(30) ? (u32)between(0, 50) : w->id;
 	static const u8 nothing[66000];
 	switch(between(0, 12)){
@@ -655,6 +656,11 @@ static void viewer_step(void){
 			static const u32 keys[] = { 30, 42, 29, 16, 57, 103, 0, 999, XWM_KEY_MODIFIERS_ONLY };
 			const struct xwm_input_key k = { .surface_id = id, .key = keys[between(0, 8)], .state = between(0, 1), .mods_depressed = between(0, 1) };
 			viewer_says(v, XWM_MSG_INPUT_KEY, &k, sizeof(k));
+			const struct window *real = window_with_id(id);
+			if(k.key == 30 && k.state != 0 && v->cap != 0 && id != 0 && id == w->id && real != NULL){ // (whoever used it before)
+				if(real->keyboard != w->active) failed("a window doesn't know if it has the keyboard that's being used");
+				typed += w->active;
+			}
 			break;
 		}
 		case 3: case 4: case 5: case 6: case 7: {
@@ -671,6 +677,8 @@ static void viewer_step(void){
 		case 8: case 9: {
 			const struct xwm_surface_configure c = { id, one_in(9) ? (u32)rand() : (u32)between(0, 300), between(0, 300), rand() & 0x1F };
 			viewer_says(v, XWM_MSG_SURFACE_CONFIGURE, &c, sizeof(c));
+			w = (v->cap != 0 && id != 0) ? shown_with(v, id) : NULL;
+			if(w != NULL) w->active = c.state & xwm_configure_state_bit(4);
 			break;
 		}
 		case 10: {
@@ -780,7 +788,7 @@ int main(int argc, char **argv){
 	for(int i = 0; i < 64; i++) if(memories[i].ours != 0) failed("some memory's still shared");
 	if(engines == 0 || engines_gone != engines) failed("an engine went, and nobody will look for another");
 	if(slots_drawn == 0 || slots_sent == 0) failed("nothing went through shared memory");
-	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0 || fulls == 0 || waited == 0) failed("nothing was tried, or a window is left");
+	if(windows != NULL || compared == 0 || events == 0 || agains == 0 || pastes == 0 || fulls == 0 || waited == 0 || typed == 0) failed("nothing was tried, or a window is left");
 	printf("session: PASS (%u frames, %u events, and %u windows were the same)\n", (unsigned)frames, (unsigned)events, (unsigned)compared);
 	return 0;
 }

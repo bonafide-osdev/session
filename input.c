@@ -1,6 +1,6 @@
 //              ---- input.c ----
 // this source code (making up part of the session)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Keys and the mouse. Each viewer can have its own, but programs only see one of each: those of whichever was used last.
@@ -79,6 +79,12 @@ static void take_control(struct viewer *v){
 			w->used.modifiers = 0;
 		}
 		control = v;
+		for(struct window *w = windows; w != NULL && v != NULL; w = w->next){
+			const struct view *view = view_of(v, w);
+			if(view != NULL && view->active){ // (it won't say so again)
+				set_keyboard(w, true);
+			}
+		}
 	}
 }
 
@@ -222,6 +228,9 @@ static void on_configure(struct viewer *v, struct window *w, const struct xwm_su
 	enum { fullscreen = 2, activated = 4 }; // (as xdg_toplevel has them)
 	const bool active = m->state & xwm_configure_state_bit(activated);
 	struct view *view = view_of(v, w);
+	if(view != NULL){
+		view->active = active;
+	}
 	if(active){
 		take_control(v);
 	}
